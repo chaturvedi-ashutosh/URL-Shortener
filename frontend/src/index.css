@@ -1,0 +1,57 @@
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  background: #f8f9fb;
+  color: #1a1a2e;
+}
+.container { max-width: 720px; margin: 0 auto; padding: 2rem 1.5rem; }
+h1 { font-size: 1.75rem; margin-bottom: 1.5rem; }
+.card {
+  background: white;
+  border: 1px solid #e5e7eb;
+  border-radius: 12px;
+  padding: 1.5rem;
+  margin-bottom: 1.5rem;
+}
+form { display: flex; flex-direction: column; gap: 0.75rem; }
+.row { display: flex; gap: 0.75rem; }
+input {
+  padding: 0.6rem 0.8rem;
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
+  font-size: 0.95rem;
+  flex: 1;
+}
+button {
+  padding: 0.6rem 1rem;
+  border: none;
+  border-radius: 8px;
+  background: #6366f1;
+  color: white;
+  font-weight: 600;
+  cursor: pointer;
+}
+button:disabled { opacity: 0.6; cursor: not-allowed; }
+.error { color: #dc2626; font-size: 0.9rem; }
+.muted { color: #6b7280; font-size: 0.9rem; }
+.result { margin-top: 0.75rem; padding: 0.75rem; background: #f0fdf4; border-radius: 8px; }
+table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
+th, td { text-align: left; padding: 0.5rem; border-bottom: 1px solid #f0f0f0; font-size: 0.9rem; }
+.truncate { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.actions { display: flex; gap: 0.4rem; }
+.actions button { padding: 0.35rem 0.7rem; font-size: 0.8rem; }
+td a { color: #6366f1; text-decoration: none; }
+td a:hover { text-decoration: underline; }
+.modal-backdrop {
+  position: fixed; inset: 0; background: rgba(0,0,0,0.4);
+  display: flex; align-items: center; justify-content: center;
+}
+.modal {
+  background: white; border-radius: 12px; padding: 1.5rem;
+  width: 90%; max-width: 480px; position: relative;
+}
+.modal .close {
+  position: absolute; top: 0.75rem; right: 0.75rem;
+  background: none; color: #6b7280; font-size: 1.25rem; padding: 0.2rem 0.5rem;
+}
