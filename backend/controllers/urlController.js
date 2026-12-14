@@ -1,177 +1,170 @@
 const UAParser = require('ua-parser-js');
+const DailyClick = require('../models/DailyClick');
 const Url = require('../models/Url');
 const generateSlug = require('../utils/generateSlug');
-const { redisClient } = require('../config/redis');
+const { getCachedLink, cacheLink } = require('../utils/redirectCache');
 
-const CACHE_TTL_SECONDS = 3600; // cached slug->longUrl mappings expire after 1 hour
-const CACHE_PREFIX = 'url:';
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_GENERATION_ATTEMPTS = 5;
+const MAX_ALIAS_LENGTH = 128;
+const ALIAS_ERROR = 'Use an alias of 1–128 characters without slashes, control characters, or surrounding spaces. The aliases health, . and .. are reserved.';
 
-const isValidUrl = (str) => {
+function parseDestination(value) {
+  if (typeof value !== 'string') return null;
   try {
-    const parsed = new URL(str);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : null;
   } catch {
-    return false;
+    return null;
   }
-};
+}
 
-/**
- * POST /api/shorten
- * Creates a new short URL. Supports an optional custom slug and expiry.
- */
-const createShortUrl = async (req, res) => {
-  const { longUrl, customSlug, expiresInDays } = req.body;
+function encodeAlias(alias) {
+  if (typeof alias !== 'string' || alias.length > MAX_ALIAS_LENGTH || alias.trim() !== alias) return null;
+  if (/[/\\\p{Cc}]/u.test(alias) || ['health', '.', '..'].includes(alias.toLowerCase())) return null;
+  try {
+    return encodeURIComponent(alias);
+  } catch {
+    return null;
+  }
+}
 
-  if (!longUrl || !isValidUrl(longUrl)) {
-    return res.status(400).json({ error: 'A valid longUrl (http/https) is required.' });
+function parseExpiration(value) {
+  if (value == null || value === '') return null;
+  if (typeof value !== 'string' && typeof value !== 'number') return undefined;
+  const days = Number(value);
+  if (!Number.isSafeInteger(days) || days < 1) return undefined;
+  const expiresAt = new Date(Date.now() + days * DAY_MS);
+  return Number.isFinite(expiresAt.getTime()) ? expiresAt : undefined;
+}
+
+function redirectData(url) {
+  return { id: url._id.toString(), longUrl: url.longUrl, expiresAt: url.expiresAt?.getTime() ?? null };
+}
+
+// The unique index decides which request wins a simultaneous alias collision.
+async function createShortUrl(req, res) {
+  const { longUrl, customSlug, expiresInDays } = req.body ?? {};
+  const destination = parseDestination(longUrl);
+  if (!destination) return res.status(400).json({ error: 'Enter a valid HTTP or HTTPS destination URL.' });
+
+  const isCustomSlug = customSlug != null && customSlug !== '';
+  const encodedAlias = isCustomSlug ? encodeAlias(customSlug) : null;
+  if (isCustomSlug && !encodedAlias) return res.status(400).json({ error: ALIAS_ERROR });
+
+  const expiresAt = parseExpiration(expiresInDays);
+  if (expiresAt === undefined) {
+    return res.status(400).json({ error: 'Enter a positive whole number of days that produces a valid expiration date.' });
   }
 
-  let slug;
-  let isCustomSlug = false;
-
-  if (customSlug) {
-    // Custom slugs must be unique — check up front so we can return a clean 409
-    // instead of letting the DB throw a duplicate-key error.
-    const existing = await Url.findOne({ slug: customSlug });
-    if (existing) {
-      return res.status(409).json({ error: `Slug "${customSlug}" is already taken.` });
+  const baseUrl = (process.env.BASE_URL || `http://localhost:${process.env.PORT || 5000}`).replace(/\/+$/, '');
+  const attempts = isCustomSlug ? 1 : MAX_GENERATION_ATTEMPTS;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const slug = isCustomSlug ? customSlug : generateSlug();
+    let url;
+    try {
+      url = await Url.create({ longUrl: destination, slug, isCustomSlug, expiresAt });
+    } catch (error) {
+      if (error.code !== 11000 || !error.keyPattern?.slug) throw error;
+      if (isCustomSlug) return res.status(409).json({ error: `Slug "${slug}" is already taken.` });
+      continue;
     }
-    slug = customSlug;
-    isCustomSlug = true;
-  } else {
-    // Collision handling: nanoid collisions are astronomically rare, but
-    // "rare" isn't "never" — retry a few times before giving up.
-    let attempts = 0;
-    do {
-      slug = generateSlug();
-      const clash = await Url.findOne({ slug });
-      if (!clash) break;
-      attempts += 1;
-    } while (attempts < 5);
 
-    if (attempts === 5) {
-      return res.status(500).json({ error: 'Could not generate a unique slug, please retry.' });
-    }
+    void cacheLink(slug, redirectData(url));
+    return res.status(201).json({
+      shortUrl: `${baseUrl}/${encodedAlias ?? slug}`,
+      slug,
+      longUrl: url.longUrl,
+      expiresAt: url.expiresAt,
+    });
   }
 
-  const expiresAt = expiresInDays
-    ? new Date(Date.now() + Number(expiresInDays) * 24 * 60 * 60 * 1000)
-    : null;
+  return res.status(500).json({ error: 'Could not generate a unique slug, please retry.' });
+}
 
-  const url = await Url.create({ longUrl, slug, isCustomSlug, expiresAt });
-
-  // Warm the cache immediately so the very first redirect is also a cache hit.
-  await redisClient.setEx(`${CACHE_PREFIX}${slug}`, CACHE_TTL_SECONDS, longUrl);
-
-  return res.status(201).json({
-    shortUrl: `${process.env.BASE_URL}/${slug}`,
-    slug,
-    longUrl,
-    expiresAt,
-  });
-};
-
-/**
- * GET /:slug
- * Redirects to the original URL and logs a click event.
- *
- * Cache strategy: cache-aside (lazy loading).
- *  1. Check Redis first.
- *  2. On a miss, read Mongo, then populate Redis for next time.
- *  3. Either way, respond fast — click logging happens *after* the redirect
- *     is sent, so analytics never adds latency to the user's request.
- */
-const redirectToLongUrl = async (req, res) => {
+async function redirectToLongUrl(req, res) {
   const { slug } = req.params;
-  const cacheKey = `${CACHE_PREFIX}${slug}`;
-
-  let longUrl = await redisClient.get(cacheKey);
-  let urlDoc = null;
-
-  if (longUrl) {
-    // Cache hit — skip Mongo entirely for the redirect itself.
-    res.redirect(302, longUrl);
-  } else {
-    // Cache miss — fall back to Mongo.
-    urlDoc = await Url.findOne({ slug });
-
-    if (!urlDoc) {
-      return res.status(404).json({ error: 'Short URL not found.' });
-    }
-    if (urlDoc.expiresAt && urlDoc.expiresAt < new Date()) {
-      return res.status(410).json({ error: 'This link has expired.' });
-    }
-
-    longUrl = urlDoc.longUrl;
-    res.redirect(302, longUrl);
-    await redisClient.setEx(cacheKey, CACHE_TTL_SECONDS, longUrl);
+  const cached = await getCachedLink(slug);
+  let link = cached;
+  if (!link) {
+    const url = await Url.findOne({ slug }, 'longUrl expiresAt').lean();
+    if (!url) return res.status(404).json({ error: 'Short URL not found.' });
+    link = redirectData(url);
   }
 
-  // Fire-and-forget analytics write — response has already been sent above,
-  // so a slow DB write here never blocks the user's redirect.
-  logClick(slug, req).catch((err) => console.error('[Analytics] Failed to log click:', err));
-};
+  const now = new Date();
+  if (link.expiresAt !== null && link.expiresAt <= now.getTime()) {
+    return res.status(410).json({ error: 'This link has expired.' });
+  }
 
-const logClick = async (slug, req) => {
-  const parser = new UAParser(req.headers['user-agent']);
-  const deviceType = parser.getDevice().type || 'desktop'; // ua-parser leaves this undefined for desktop
+  res.redirect(302, link.longUrl);
+  if (!cached) void cacheLink(slug, link);
+  recordClick(link, now, req.headers['user-agent'])
+    .catch((error) => console.error('[Analytics] Failed to record click:', error));
+}
 
-  await Url.updateOne(
-    { slug },
+async function recordClick(link, timestamp, userAgent) {
+  const day = timestamp.toISOString().split('T')[0];
+  const device = new UAParser(userAgent).getDevice().type || 'desktop';
+  await DailyClick.updateOne(
+    { _id: `${link.id}:${day}:${device}` },
     {
-      $push: { clicks: { device: deviceType, browser: parser.getBrowser().name || 'unknown', ip: req.ip } },
-      $inc: { clickCount: 1 },
-    }
+      $setOnInsert: { linkId: link.id, day, device, expiresAt: link.expiresAt },
+      $inc: { count: 1 },
+    },
+    { upsert: true }
   );
-};
+}
 
-/**
- * GET /api/analytics/:slug
- * Returns aggregated stats for a single short URL.
- */
-const getAnalytics = async (req, res) => {
+async function getAnalytics(req, res) {
   const { slug } = req.params;
-  const urlDoc = await Url.findOne({ slug });
+  const url = await Url.findOne({ slug }, 'slug longUrl clickCount createdAt expiresAt clicks.device clicks.timestamp').lean();
+  if (!url) return res.status(404).json({ error: 'Short URL not found.' });
 
-  if (!urlDoc) {
-    return res.status(404).json({ error: 'Short URL not found.' });
+  const dailyClicks = await DailyClick.find({ linkId: url._id }, 'day device count').lean();
+  const deviceBreakdown = Object.create(null);
+  const clicksByDay = Object.create(null);
+  const addClicks = (day, device, count) => {
+    deviceBreakdown[device] = (deviceBreakdown[device] ?? 0) + count;
+    clicksByDay[day] = (clicksByDay[day] ?? 0) + count;
+  };
+
+  for (const click of url.clicks ?? []) {
+    addClicks(click.timestamp.toISOString().split('T')[0], click.device ?? 'unknown', 1);
   }
 
-  // Aggregate device breakdown and a daily click timeline in application code.
-  // For a bigger dataset you'd push this into a Mongo aggregation pipeline
-  // instead of pulling every click document into Node — worth mentioning
-  // as the next optimization step in an interview.
-  const deviceBreakdown = {};
-  const clicksByDay = {};
-
-  for (const click of urlDoc.clicks) {
-    deviceBreakdown[click.device] = (deviceBreakdown[click.device] || 0) + 1;
-    const day = click.timestamp.toISOString().split('T')[0];
-    clicksByDay[day] = (clicksByDay[day] || 0) + 1;
+  let totalClicks = url.clickCount ?? 0;
+  for (const { day, device, count } of dailyClicks) {
+    addClicks(day, device, count);
+    totalClicks += count;
   }
 
   return res.json({
-    slug: urlDoc.slug,
-    longUrl: urlDoc.longUrl,
-    totalClicks: urlDoc.clickCount,
-    createdAt: urlDoc.createdAt,
-    expiresAt: urlDoc.expiresAt,
+    slug: url.slug,
+    longUrl: url.longUrl,
+    totalClicks,
+    createdAt: url.createdAt,
+    expiresAt: url.expiresAt ?? null,
     deviceBreakdown,
     clicksByDay,
   });
-};
+}
 
-/**
- * GET /api/urls
- * Lists all short URLs (for the dashboard). No auth in this version —
- * see README for how you'd scope this per-user with real accounts.
- */
-const listUrls = async (req, res) => {
-  const urls = await Url.find({}, { clicks: 0 }) // exclude raw click log, dashboard only needs the count
-    .sort({ createdAt: -1 })
-    .limit(100);
+async function listUrls(req, res) {
+  const urls = await Url.find({}, { clicks: 0 }).sort({ createdAt: -1, _id: -1 }).limit(100).lean();
+  if (urls.length === 0) return res.json(urls);
 
-  return res.json(urls);
-};
+  const totals = await DailyClick.aggregate([
+    { $match: { linkId: { $in: urls.map((url) => url._id) } } },
+    { $group: { _id: '$linkId', count: { $sum: '$count' } } },
+  ]);
+  const totalsByLink = new Map(totals.map(({ _id, count }) => [_id.toString(), count]));
+  return res.json(urls.map((url) => ({
+    ...url,
+    isCustomSlug: url.isCustomSlug ?? false,
+    expiresAt: url.expiresAt ?? null,
+    clickCount: (url.clickCount ?? 0) + (totalsByLink.get(url._id.toString()) ?? 0),
+  })));
+}
 
 module.exports = { createShortUrl, redirectToLongUrl, getAnalytics, listUrls };

@@ -1,8 +1,6 @@
 const mongoose = require('mongoose');
 
-// Each visit to a short link gets logged as a subdocument.
-// Embedding is a deliberate choice here (see README) — click events are
-// always read/written in the context of a single URL, so we avoid a join.
+// Historical clicks remain readable after new visits move to daily rollups.
 const clickSchema = new mongoose.Schema(
   {
     timestamp: { type: Date, default: Date.now },
@@ -41,10 +39,12 @@ const urlSchema = new mongoose.Schema(
     },
     clickCount: {
       type: Number,
-      default: 0, // denormalized counter so we don't need clicks.length on every read
+      default: 0, // Count of historical clicks stored on the URL document.
     },
   },
   { timestamps: true }
 );
+
+urlSchema.index({ createdAt: -1, _id: -1 });
 
 module.exports = mongoose.model('Url', urlSchema);

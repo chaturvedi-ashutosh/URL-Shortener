@@ -22,6 +22,8 @@ const rateLimiter = (options = {}) => {
   const maxRequests = options.maxRequests || Number(process.env.RATE_LIMIT_MAX_REQUESTS) || 20;
 
   return async (req, res, next) => {
+    if (!redisClient.isReady) return next();
+
     try {
       // Key by IP + route so /api/shorten and redirects have independent budgets.
       const identifier = req.ip || req.connection.remoteAddress;

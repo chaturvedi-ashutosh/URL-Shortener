@@ -6,6 +6,8 @@ const express = require('express');
 const cors = require('cors');
 const connectDB = require('./config/db');
 const { connectRedis } = require('./config/redis');
+const Url = require('./models/Url');
+const DailyClick = require('./models/DailyClick');
 const urlRoutes = require('./routes/urlRoutes');
 
 const app = express();
@@ -28,8 +30,12 @@ const PORT = process.env.PORT || 5000;
 
 const start = async () => {
   await connectDB();
-  await connectRedis();
+  await Promise.all([Url.init(), DailyClick.init()]);
+  connectRedis().catch((err) => console.warn('[Redis] Connection failed:', err.message));
   app.listen(PORT, () => console.log(`[Server] Listening on port ${PORT}`));
 };
 
-start();
+start().catch((err) => {
+  console.error('[Server] Startup failed:', err);
+  process.exit(1);
+});

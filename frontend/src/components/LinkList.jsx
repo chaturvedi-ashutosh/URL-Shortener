@@ -1,56 +1,128 @@
-import { useEffect, useState } from 'react';
-import { fetchUrls, BASE } from '../api/urlApi';
+import { useState } from 'react';
+import { getShortUrl } from '../api/urlApi';
+import { formatDate, formatNumber } from '../format';
 import AnalyticsPanel from './AnalyticsPanel';
+import CopyButton from './CopyButton';
+import Icon from './Icon';
 
-export default function LinkList({ refreshKey }) {
-  const [urls, setUrls] = useState([]);
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(true);
+export default function LinkList({ links, loading, error, onRefresh, onCreate }) {
+  const [search, setSearch] = useState('');
+  const [sort, setSort] = useState('newest');
   const [selectedSlug, setSelectedSlug] = useState(null);
-  const [copiedSlug, setCopiedSlug] = useState(null);
+  const [copyError, setCopyError] = useState('');
+  const query = search.trim().toLowerCase();
+  const matchingLinks = links?.filter((link) =>
+    link.slug.toLowerCase().includes(query) || link.longUrl.toLowerCase().includes(query)
+  ) ?? [];
 
-  const copyLink = async (slug) => {
-    try {
-      await navigator.clipboard.writeText(`${BASE}/${slug}`);
-      setCopiedSlug(slug);
-      window.setTimeout(() => setCopiedSlug(null), 1500);
-    } catch {
-      setError('Could not access the clipboard. Try copying the link from its destination.');
-    }
-  };
-
-  useEffect(() => {
-    let active = true;
-    setLoading(true);
-    setError('');
-    fetchUrls().then((data) => { if (active) setUrls(data); }).catch((err) => { if (active) setError(err.message); }).finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
-  }, [refreshKey]);
+  if (sort === 'clicks') matchingLinks.sort((a, b) => b.clickCount - a.clickCount);
+  if (sort === 'oldest') matchingLinks.reverse();
 
   return (
-    <section className="card links-card" aria-labelledby="links-heading">
-      <div className="section-heading links-heading">
-        <div><p className="eyebrow">YOUR WORKSPACE</p><h2 id="links-heading">Your links <span className="count-badge">{urls.length}</span></h2></div>
-        {urls.length > 0 && <span className="muted heading-note">Manage and track your links</span>}
+    <section id="link-library" className="panel library-panel" aria-labelledby="library-heading">
+      <div className="library-header">
+        <div className="panel-heading">
+          <h2 id="library-heading">Link library</h2>
+          <p>{links?.length
+            ? `Browse and manage your latest ${formatNumber(links.length)} ${links.length === 1 ? 'link' : 'links'}.`
+            : 'Find, copy, and track your short links.'}</p>
+        </div>
+        <div className="library-tools">
+          <label className="control control-with-icon search-control">
+            <Icon name="search" size={17} />
+            <span className="sr-only">Search links</span>
+            <input type="search" placeholder="Search links" value={search} onChange={(event) => setSearch(event.target.value)} />
+          </label>
+          <label className="control select-control">
+            <span className="sr-only">Sort links</span>
+            <select value={sort} onChange={(event) => setSort(event.target.value)}>
+              <option value="newest">Newest first</option>
+              <option value="oldest">Oldest first</option>
+              <option value="clicks">Most clicks</option>
+            </select>
+            <Icon name="chevron-down" size={15} />
+          </label>
+          <button className="button button-secondary refresh-button" type="button" title="Refresh links" aria-label="Refresh links" onClick={onRefresh} disabled={loading}>
+            <Icon name="refresh" size={16} />
+          </button>
+        </div>
       </div>
-      {error && <p className="error" role="alert">{error}</p>}
-      {loading ? <div className="loading-state"><span className="spinner" aria-hidden="true" />Loading your links…</div> : urls.length === 0 && !error ? (
-        <div className="empty-state"><span className="empty-icon" aria-hidden="true">↗</span><h3>Your next great link starts here</h3><p>Paste a long URL above to create a short, shareable link. Your links and performance will show up here.</p></div>
-      ) : (
-        <div className="table-wrap"><table>
-          <thead><tr><th>SHORT LINK</th><th>DESTINATION</th><th>CLICKS</th><th>CREATED</th><th><span className="sr-only">Actions</span></th></tr></thead>
-          <tbody>{urls.map((u) => (
-            <tr key={u.slug}>
-              <td data-label="Short link"><a className="slug-link" href={`${BASE}/${u.slug}`} target="_blank" rel="noreferrer"><code>{u.slug}</code><span aria-hidden="true">↗</span></a></td>
-              <td data-label="Destination" className="destination-cell"><a className="destination-link" href={u.longUrl} target="_blank" rel="noreferrer" title={u.longUrl}>{u.longUrl}</a></td>
-              <td data-label="Clicks"><span className="click-badge">{u.clickCount}</span></td>
-              <td data-label="Created" className="date-cell">{new Date(u.createdAt).toLocaleDateString()}</td>
-              <td data-label="Actions"><div className="actions"><button className="secondary-button" type="button" onClick={() => copyLink(u.slug)} aria-label={`Copy short link ${u.slug}`}>{copiedSlug === u.slug ? 'Copied!' : 'Copy'}</button><button className="text-button" type="button" onClick={() => setSelectedSlug(u.slug)} aria-label={`View analytics for ${u.slug}`}>Analytics <span aria-hidden="true">→</span></button></div></td>
-            </tr>
-          ))}</tbody>
-        </table></div>
+      {error && (
+        <div className="library-notice notice notice-error" role="alert">
+          <Icon name="alert" size={18} />
+          <span>{error}{links ? ' Showing the last loaded links.' : ''}</span>
+          <button className="button button-secondary" type="button" onClick={onRefresh}>Try again</button>
+        </div>
       )}
+      {copyError && <p className="library-notice notice notice-error" role="alert"><Icon name="alert" size={17} />{copyError}</p>}
+      <div className="library-content" aria-busy={loading}>
+        {!links && loading && (
+          <div className="library-state" role="status"><span className="spinner" aria-hidden="true" /> Loading links…</div>
+        )}
+        {matchingLinks.length > 0 && <LinkTable links={matchingLinks} onAnalytics={setSelectedSlug} onCopyError={setCopyError} />}
+        {links && matchingLinks.length === 0 && (
+          <div className="library-state">
+            <span className="icon-tile icon-tile--violet"><Icon name={query ? 'search' : 'link'} size={23} /></span>
+            <h3>{query ? 'No matching links' : 'No links yet'}</h3>
+            <p>{query ? 'Try a different alias or destination.' : 'Create a short link to start building your library.'}</p>
+            {query ? (
+              <button className="button button-secondary" type="button" onClick={() => setSearch('')}>Clear search</button>
+            ) : (
+              <a className="button button-secondary" href="#create-link" onClick={onCreate}><Icon name="plus" size={16} /> Create a link</a>
+            )}
+          </div>
+        )}
+      </div>
       {selectedSlug && <AnalyticsPanel slug={selectedSlug} onClose={() => setSelectedSlug(null)} />}
     </section>
+  );
+}
+
+function LinkTable({ links, onAnalytics, onCopyError }) {
+  return (
+    <div className="table-wrap">
+      <table role="table" aria-label="Short links">
+        <thead role="rowgroup">
+          <tr role="row">
+            <th role="columnheader" scope="col">Short link</th>
+            <th role="columnheader" scope="col">Destination</th>
+            <th role="columnheader" scope="col">Clicks</th>
+            <th role="columnheader" scope="col">Created</th>
+            <th role="columnheader" scope="col"><span className="sr-only">Actions</span></th>
+          </tr>
+        </thead>
+        <tbody role="rowgroup">
+          {links.map((link) => {
+            const shortUrl = getShortUrl(link.slug);
+            return (
+              <tr key={link.slug} role="row">
+                <td role="cell" className="short-cell">
+                  <a className="slug-link" href={shortUrl} title={shortUrl} target="_blank" rel="noreferrer">
+                    <span className="link-row-icon"><Icon name="link" size={16} /></span>
+                    <span className="truncate">/{link.slug}</span>
+                    <Icon name="external" size={14} />
+                  </a>
+                </td>
+                <td role="cell" className="destination-cell">
+                  <a className="destination-link truncate" href={link.longUrl} title={link.longUrl} target="_blank" rel="noreferrer">{link.longUrl}</a>
+                </td>
+                <td role="cell" className="click-cell">
+                  <span className="click-count">{formatNumber(link.clickCount)}<span className="mobile-click-label"> clicks</span></span>
+                </td>
+                <td role="cell" className="date-cell">{formatDate(link.createdAt)}</td>
+                <td role="cell" className="actions-cell">
+                  <div className="row-actions">
+                    <CopyButton label="Copy" description={`Copy short link ${link.slug}`} value={shortUrl} onError={onCopyError} />
+                    <button className="button button-secondary" type="button" onClick={() => onAnalytics(link.slug)} aria-label={`View analytics for ${link.slug}`}>
+                      <Icon name="chart" size={16} /> Analytics
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
   );
 }

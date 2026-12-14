@@ -5,6 +5,7 @@ const { createClient } = require('redis');
 // but for this project a single client with different key prefixes is enough.
 const redisClient = createClient({
   url: process.env.REDIS_URL,
+  disableOfflineQueue: true,
 });
 
 redisClient.on('error', (err) => console.error('[Redis] Client error:', err));
